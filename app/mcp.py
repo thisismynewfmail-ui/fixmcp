@@ -304,17 +304,27 @@ class MCPServer:
     def _notify(self, method: str, params: dict):
         self._write({"jsonrpc": "2.0", "method": method, "params": params})
 
-    def _request(self, method: str, params: dict, timeout: float):
+    def _request(self, method: str, params: dict, timeout: float, cancel=None):
         with self._lock:
             self._next_id += 1
             rid = self._next_id
             slot = {"event": threading.Event(), "result": None, "error": None}
             self._pending[rid] = slot
         self._write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        if not slot["event"].wait(timeout):
-            with self._lock:
-                self._pending.pop(rid, None)
-            raise TimeoutError(f"{method} timed out after {timeout:.0f}s")
+        # Wait in short slices rather than one long blocking call so that a
+        # user STOP (cancel) frees the generation promptly — a slow browser
+        # tool (e.g. browser_snapshot on a heavy, never-settling page) must not
+        # wedge the core for the whole timeout with no way to abort.
+        deadline = time.monotonic() + timeout
+        while not slot["event"].wait(0.25):
+            if cancel is not None and cancel():
+                with self._lock:
+                    self._pending.pop(rid, None)
+                raise RuntimeError(f"{method} cancelled")
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    self._pending.pop(rid, None)
+                raise TimeoutError(f"{method} timed out after {timeout:.0f}s")
         with self._lock:
             self._pending.pop(rid, None)
         if slot["error"] is not None:
@@ -369,15 +379,21 @@ class MCPServer:
             pass  # consumed so the pipe never blocks; not surfaced to the UI
 
     # -- tools -----------------------------------------------------------
-    def call_tool(self, tool_name: str, arguments: dict, timeout: float = DEFAULT_CALL_TIMEOUT) -> dict:
-        """Invoke a tool; returns {text, is_error}."""
+    def call_tool(self, tool_name: str, arguments: dict, timeout: float = DEFAULT_CALL_TIMEOUT,
+                  cancel=None) -> dict:
+        """Invoke a tool; returns {text, is_error}.
+
+        ``cancel`` is an optional zero-arg predicate polled while the call is in
+        flight; when it returns truthy the wait is abandoned (the user pressed
+        STOP) and a cancelled result is returned instead of blocking out the
+        full ``timeout``."""
         if not self.is_running():
             return {"text": f"[tool error] server '{self.name}' is not running", "is_error": True}
         try:
             result = self._request("tools/call", {
                 "name": tool_name,
                 "arguments": arguments or {},
-            }, timeout=timeout)
+            }, timeout=timeout, cancel=cancel)
         except Exception as e:  # noqa: BLE001
             return {"text": f"[tool error] {str(e)[:300]}", "is_error": True}
         if not isinstance(result, dict):
@@ -448,12 +464,12 @@ class MCPManager:
         srv.stop()
         return True
 
-    def call(self, server: str, tool: str, arguments: dict) -> dict:
+    def call(self, server: str, tool: str, arguments: dict, cancel=None) -> dict:
         with self._lock:
             srv = self._servers.get(server)
         if not srv:
             return {"text": f"[tool error] unknown server '{server}'", "is_error": True}
-        return srv.call_tool(tool, arguments)
+        return srv.call_tool(tool, arguments, cancel=cancel)
 
     def status_payload(self) -> list[dict]:
         with self._lock:

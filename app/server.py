@@ -533,13 +533,18 @@ def _clip_tool_text(text: str, limit: int) -> str:
     return text[:head] + marker + (text[-tail:] if tail > 0 else "")
 
 
-def _execute_tool_calls(sid, tool_calls, name_map, max_result_chars=0):
+def _execute_tool_calls(sid, tool_calls, name_map, max_result_chars=0, cancel=None):
     """Run each requested tool through its MCP server, storing a `tool` message
     per call (live "running" → final result) so the transcript shows the work.
 
     This is the hand-off between the two systems: the model's requested calls are
     routed to the MCP manager and their observations are written back into the
     session as `tool` messages, ready to be replayed into the next model turn.
+
+    ``cancel`` is the generation's stop predicate; it is forwarded into the MCP
+    call so a STOP during a slow tool (e.g. browser_snapshot on a heavy page)
+    aborts the wait instead of pinning the core for the whole timeout, and any
+    not-yet-started calls in the batch are short-circuited.
     """
     for tc in tool_calls:
         tname = tc["name"]
@@ -558,24 +563,28 @@ def _execute_tool_calls(sid, tool_calls, name_map, max_result_chars=0):
         # resolved — a parse slip, an unknown tool, or an unexpected error becomes
         # a tool result the model can react to, never a block stuck on "executing…".
         try:
-            route = name_map.get(tname)
-            if route is None:
-                out = {"text": f"[tool error] unknown or disabled tool '{tname}'",
-                       "is_error": True}
+            if cancel is not None and cancel():
+                out = {"text": "[tool stopped] generation was interrupted before "
+                               "this call ran", "is_error": True}
             else:
-                # Parse the streamed argument string into an object for the call.
-                raw_args = tc.get("arguments") or ""
-                try:
-                    args = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError as e:
-                    # Surface the bad JSON back to the model instead of silently
-                    # calling with no arguments (which would mask the mistake).
-                    out = {"text": f"[tool error] arguments were not valid JSON "
-                                   f"({str(e)[:80]}): {raw_args[:200]}", "is_error": True}
+                route = name_map.get(tname)
+                if route is None:
+                    out = {"text": f"[tool error] unknown or disabled tool '{tname}'",
+                           "is_error": True}
                 else:
-                    if not isinstance(args, dict):
-                        args = {"value": args}
-                    out = mcp_manager.call(route[0], route[1], args)
+                    # Parse the streamed argument string into an object for the call.
+                    raw_args = tc.get("arguments") or ""
+                    try:
+                        args = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError as e:
+                        # Surface the bad JSON back to the model instead of silently
+                        # calling with no arguments (which would mask the mistake).
+                        out = {"text": f"[tool error] arguments were not valid JSON "
+                                       f"({str(e)[:80]}): {raw_args[:200]}", "is_error": True}
+                    else:
+                        if not isinstance(args, dict):
+                            args = {"value": args}
+                        out = mcp_manager.call(route[0], route[1], args, cancel=cancel)
         except Exception as e:  # noqa: BLE001
             out = {"text": f"[tool error] {str(e)[:300]}", "is_error": True}
 
@@ -662,7 +671,13 @@ def _run_generation(sid, pid, text, images, settings, tools=None, name_map=None)
 
             # --- transition: run the tools, fold results back into context ---
             _execute_tool_calls(sid, tool_calls, name_map,
-                                max_result_chars=int(settings.get("mcp_max_result_chars", 0) or 0))
+                                max_result_chars=int(settings.get("mcp_max_result_chars", 0) or 0),
+                                cancel=_stop_event.is_set)
+
+            # A STOP during tool execution ends the turn here — don't open
+            # another model hop on top of an interrupted observation.
+            if _stop_event.is_set():
+                break
 
             if turn == max_iters - 1:
                 socketio.emit("toast", {"text": f"Tool loop cap reached ({max_iters})"})
